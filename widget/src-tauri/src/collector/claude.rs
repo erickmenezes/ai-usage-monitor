@@ -41,7 +41,7 @@ fn profile_name(profile_dir: &Path) -> String {
 fn run(profile_dir: &Path, name: &str) -> Result<Provider, String> {
     let path = profile_dir.join(".credentials.json");
     let mut data = read_json(&path)?;
-    refresh(&path, &mut data)?;
+    ensure_fresh(profile_dir, &path, &mut data)?;
 
     let oauth = data
         .get("claudeAiOauth")
@@ -133,11 +133,67 @@ fn money(minor: f64, currency: &str, places: usize) -> String {
     format!("{symbol}{value:.places$}")
 }
 
+/// True when the access token is gone or inside the 2 min refresh window.
+fn expiring(data: &Value) -> bool {
+    let expires_at = data
+        .get("claudeAiOauth")
+        .and_then(|oauth| oauth.get("expiresAt"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    expires_at <= now_ms() + 120_000.0
+}
+
+/// Brings the profile's cached credential up to date, healing the refresh race
+/// against the Claude Code CLI.
+///
+/// A profile registered from an existing CLI login is a *copy* of a session the
+/// CLI still owns, and the token endpoint rotates the refresh token on every
+/// use: whichever side refreshes first leaves the other holding a token the
+/// server has already dropped, and that copy stays dead — the account then has
+/// to be registered again by hand. The account in daily use in the CLI loses
+/// this race almost every time.
+///
+/// So the source recorded at registration is the authority. When our copy is
+/// about to expire we adopt the source's token if it is still valid — no
+/// refresh, so nothing to race — and only refresh ourselves when the source has
+/// nothing better. A rejected refresh means the CLI rotated past us, and the
+/// source's refresh token is the live one to use instead.
+fn ensure_fresh(profile_dir: &Path, path: &Path, data: &mut Value) -> Result<(), String> {
+    if !expiring(data) {
+        return Ok(());
+    }
+    let fresh = crate::accounts::source_credential(profile_dir);
+    if let Some(fresh) = &fresh {
+        if !expiring(fresh) {
+            *data = fresh.clone();
+            return write_json(path, data);
+        }
+    }
+    match refresh(path, data) {
+        Ok(()) => Ok(()),
+        Err(err) => match fresh {
+            Some(mut fresh) => match refresh(path, &mut fresh) {
+                Ok(()) => {
+                    *data = fresh;
+                    Ok(())
+                }
+                Err(_) => Err(err),
+            },
+            None => Err(err),
+        },
+    }
+}
+
 /// Refresh-if-needed plus account identity (email, plan) for the credential at
-/// `path`, without collecting usage. Used by the accounts UI registration.
+/// `path`, without collecting usage. Used by the accounts UI registration —
+/// including to match an already-registered account, so it heals a stale copy
+/// rather than letting it register a second time under a suffixed name.
 pub(crate) fn identify(path: &Path) -> Result<(String, String), String> {
     let mut data = read_json(path)?;
-    refresh(path, &mut data)?;
+    match path.parent() {
+        Some(profile_dir) => ensure_fresh(profile_dir, path, &mut data)?,
+        None => refresh(path, &mut data)?,
+    }
     let oauth = data
         .get("claudeAiOauth")
         .ok_or("the file does not contain a Claude OAuth session")?;
@@ -187,7 +243,7 @@ fn refresh(path: &Path, data: &mut Value) -> Result<(), String> {
     };
 
     let client = super::http_client()?;
-    let response: Value = client
+    let response = client
         .post(TOKEN_URL)
         .header("User-Agent", "claude-code/2")
         .header("Accept", "application/json")
@@ -198,11 +254,19 @@ fn refresh(path: &Path, data: &mut Value) -> Result<(), String> {
             "scope": scopes,
         }))
         .send()
-        .map_err(|err| err.to_string())?
-        .error_for_status()
-        .map_err(|err| err.to_string())?
-        .json()
         .map_err(|err| err.to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        // `invalid_grant` is the revoked-token case: the login moved on without
+        // us and nothing but registering the account again will fix it.
+        let body = response.text().unwrap_or_default();
+        return Err(if body.contains("invalid_grant") {
+            "session revoked — register this account again".into()
+        } else {
+            format!("token refresh failed ({status})")
+        });
+    }
+    let response: Value = response.json().map_err(|err| err.to_string())?;
 
     let oauth = data
         .get_mut("claudeAiOauth")

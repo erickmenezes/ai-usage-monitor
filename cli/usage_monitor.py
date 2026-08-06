@@ -9,6 +9,7 @@ import calendar
 import concurrent.futures
 import datetime as dt
 import getpass
+import hashlib
 import json
 import math
 import os
@@ -168,11 +169,19 @@ def safe_name(value: str) -> str:
     return value
 
 
-def claude_keychain_read() -> dict[str, Any] | None:
+KEYCHAIN_SERVICE = "Claude Code-credentials"
+
+#: Records where a profile's credential was copied from, so a dead copy can be
+#: re-synced instead of re-added by hand. See `ensure_fresh_claude`.
+SOURCE_FILE = "source.json"
+
+
+def claude_keychain_read(service: str = KEYCHAIN_SERVICE) -> dict[str, Any] | None:
     """The Claude Code session from the macOS Keychain, or None.
 
     On macOS the CLI stores OAuth credentials in the Keychain (service
-    "Claude Code-credentials") instead of `.credentials.json` — even when
+    "Claude Code-credentials", suffixed with a hash of the config dir for a
+    CLAUDE_CONFIG_DIR login) instead of `.credentials.json` — even when
     CLAUDE_CONFIG_DIR points elsewhere. The user may see a Keychain
     permission prompt on the first read.
     """
@@ -180,7 +189,7 @@ def claude_keychain_read() -> dict[str, Any] | None:
         return None
     try:
         result = subprocess.run(
-            ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+            ["security", "find-generic-password", "-s", service, "-w"],
             capture_output=True,
             text=True,
             check=True,
@@ -190,25 +199,126 @@ def claude_keychain_read() -> dict[str, Any] | None:
         return None
 
 
-def register_claude(name: str, data: dict[str, Any]) -> None:
+def read_credential_source(source_id: str) -> dict[str, Any] | None:
+    """The credential a source id points at, or None when unreadable.
+
+    Ids match the widget's accounts view: `file:<path>` or `keychain:<service>`.
+    """
+    if source_id.startswith("file:"):
+        try:
+            return read_json(Path(source_id[len("file:"):]))
+        except Exception:
+            return None
+    if source_id.startswith("keychain:"):
+        service = source_id[len("keychain:"):]
+        if not service.startswith(KEYCHAIN_SERVICE):
+            return None
+        return claude_keychain_read(service)
+    return None
+
+
+def keychain_hash(dir_path: Path) -> str:
+    """The suffix Claude Code gives a CLAUDE_CONFIG_DIR's Keychain service."""
+    return hashlib.sha256(str(dir_path).encode()).hexdigest()[:8]
+
+
+def source_config_dir(source_id: str) -> Path | None:
+    """The Claude Code config dir a source id belongs to."""
+    if source_id.startswith("file:"):
+        return Path(source_id[len("file:"):]).parent
+    if source_id.startswith("keychain:"):
+        service = source_id[len("keychain:"):]
+        if service == KEYCHAIN_SERVICE:
+            return Path.home() / ".claude"
+        prefix = KEYCHAIN_SERVICE + "-"
+        if service.startswith(prefix):
+            suffix = service[len(prefix):]
+            for path in sorted(Path.home().glob(".claude*")):
+                if path.is_dir() and keychain_hash(path) == suffix:
+                    return path
+    return None
+
+
+def claude_config_dir_email(dir_path: Path) -> str:
+    """The account a config dir is logged into, from its `.claude.json` (which
+    sits inside a custom CLAUDE_CONFIG_DIR, but next to `~/.claude` for the
+    default). Metadata only — no credential is touched."""
+    config = dir_path / ".claude.json"
+    if dir_path == Path.home() / ".claude":
+        config = Path.home() / ".claude.json"
+    try:
+        return str((read_json(config).get("oauthAccount") or {}).get("emailAddress") or "")
+    except Exception:
+        return ""
+
+
+def profile_source(profile_dir: Path) -> tuple[str, str] | None:
+    """The (source id, account) recorded when the profile was registered, when
+    there is one. Profiles from `claude-login` own their login and record none,
+    and so keep the plain snapshot behavior."""
+    try:
+        record = read_json(profile_dir / SOURCE_FILE)
+    except Exception:
+        return None
+    source_id = record.get("source")
+    if not isinstance(source_id, str) or not source_id:
+        return None
+    email = record.get("email")
+    return source_id, email if isinstance(email, str) else ""
+
+
+def write_profile_source(profile_dir: Path, source_id: str | None) -> None:
+    """Record where the credential was copied from, so a copy the CLI has
+    rotated past can be re-synced instead of added again by hand. The account
+    goes with it: a source that later logs into a *different* account must not
+    be adopted, or the profile would silently change identity."""
+    if not source_id:
+        return
+    record: dict[str, Any] = {"source": source_id}
+    config_dir = source_config_dir(source_id)
+    email = claude_config_dir_email(config_dir) if config_dir is not None else ""
+    if email:
+        record["email"] = email
+    write_private_json(profile_dir / SOURCE_FILE, record)
+
+
+def register_claude(name: str, data: dict[str, Any], source_id: str | None = None) -> None:
     oauth = data.get("claudeAiOauth") or {}
     if not oauth.get("accessToken") or not oauth.get("refreshToken"):
         raise RuntimeError("the source does not contain a complete Claude OAuth session")
     target = CLAUDE_DIR / name / ".credentials.json"
     write_private_json(target, data)
+    write_profile_source(target.parent, source_id)
     print(f"Claude profile '{name}' registered at {target.parent}")
 
 
-def claude_add(name: str, source: Path) -> None:
+def claude_source_for_config_dir(config_dir: Path) -> str:
+    """The source id of the Claude Code login kept in `config_dir`. On macOS the
+    session lives in the Keychain (one service per config dir); elsewhere it is
+    the dir's `.credentials.json`."""
+    config_dir = config_dir.expanduser()
+    if sys.platform == "darwin":
+        service = KEYCHAIN_SERVICE
+        if config_dir != Path.home() / ".claude":
+            service = f"{KEYCHAIN_SERVICE}-{keychain_hash(config_dir)}"
+        if claude_keychain_read(service) is not None:
+            return f"keychain:{service}"
+    return f"file:{config_dir / '.credentials.json'}"
+
+
+def claude_add(name: str, source: Path, config_dir: Path | None = None) -> None:
     name = safe_name(name)
-    if source.exists():
-        data = read_json(source)
+    if config_dir is not None:
+        source_id = claude_source_for_config_dir(config_dir)
+    elif source.exists():
+        source_id = f"file:{source}"
     else:
         # macOS: the active session lives in the Keychain, not on disk.
-        data = claude_keychain_read()
-        if data is None:
-            raise RuntimeError(f"{source}: not found")
-    register_claude(name, data)
+        source_id = f"keychain:{KEYCHAIN_SERVICE}"
+    data = read_credential_source(source_id)
+    if data is None:
+        raise RuntimeError(f"no Claude session found at {source_id}")
+    register_claude(name, data, source_id)
 
 
 def claude_login(name: str, email: str | None) -> None:
@@ -227,7 +337,9 @@ def claude_login(name: str, email: str | None) -> None:
             raise RuntimeError(f"Claude login exited with code {exc.returncode}") from None
         source = temp_dir / ".credentials.json"
         if source.exists():
-            claude_add(name, source)
+            # No source recorded: this login is the profile's own, not a copy of
+            # one the CLI keeps rotating, and the temp dir is gone in a moment.
+            register_claude(safe_name(name), read_json(source))
             return
         # macOS: the login lands in the Keychain even with CLAUDE_CONFIG_DIR
         # set, so capture it from there. Note that in this case the CLI also
@@ -236,7 +348,7 @@ def claude_login(name: str, email: str | None) -> None:
         data = claude_keychain_read()
         if data is None:
             raise RuntimeError("login finished without creating a credential")
-        register_claude(name, data)
+        register_claude(safe_name(name), data, f"keychain:{KEYCHAIN_SERVICE}")
 
 
 def refresh_claude(path: Path, data: dict[str, Any]) -> dict[str, Any]:
@@ -270,11 +382,73 @@ def refresh_claude(path: Path, data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def claude_expiring(data: dict[str, Any]) -> bool:
+    """The access token is gone or inside the 2 min refresh window."""
+    oauth = data.get("claudeAiOauth") or {}
+    return float(oauth.get("expiresAt") or 0) <= time.time() * 1000 + 120_000
+
+
+def source_credential(profile_dir: Path) -> dict[str, Any] | None:
+    """The current credential of the source this profile was copied from, or
+    None when there is none, it cannot be read, or the source has since been
+    logged into another account."""
+    recorded = profile_source(profile_dir)
+    if recorded is None:
+        return None
+    source_id, expected = recorded
+    config_dir = source_config_dir(source_id)
+    if expected and config_dir is not None:
+        current = claude_config_dir_email(config_dir)
+        if current and current.lower() != expected.lower():
+            return None
+    data = read_credential_source(source_id)
+    oauth = (data or {}).get("claudeAiOauth") or {}
+    if not oauth.get("accessToken") or not oauth.get("refreshToken"):
+        return None
+    return data
+
+
+def ensure_fresh_claude(profile_dir: Path, path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    """Bring the profile's cached credential up to date, healing the refresh
+    race against the Claude Code CLI.
+
+    A profile registered from an existing CLI login is a *copy* of a session the
+    CLI still owns, and the token endpoint rotates the refresh token on every
+    use: whichever side refreshes first leaves the other holding a token the
+    server has already dropped, and that copy stays dead (until now, the account
+    had to be registered again by hand). The account in daily use in the CLI
+    loses this race almost every time.
+
+    So the source recorded at registration is the authority. When our copy is
+    about to expire we adopt the source's token if it is still valid — no
+    refresh, so nothing to race — and only refresh ourselves when the source has
+    nothing better. A rejected refresh means the CLI rotated past us, and the
+    source's refresh token is the live one to use instead.
+    """
+    if not claude_expiring(data):
+        return data
+    fresh = source_credential(profile_dir)
+    if fresh is not None and not claude_expiring(fresh):
+        write_private_json(path, fresh)
+        return fresh
+    try:
+        return refresh_claude(path, data)
+    except Exception as exc:
+        if fresh is not None:
+            try:
+                return refresh_claude(path, fresh)
+            except Exception:
+                pass
+        if "invalid_grant" in str(exc):
+            raise RuntimeError("session revoked — register this account again") from None
+        raise
+
+
 def collect_claude(profile_dir: Path) -> Provider:
     name = profile_dir.name
     try:
         path = profile_dir / ".credentials.json"
-        data = refresh_claude(path, read_json(path))
+        data = ensure_fresh_claude(profile_dir, path, read_json(path))
         oauth = data["claudeAiOauth"]
         auth_headers = {
             "Authorization": f"Bearer {oauth['accessToken']}",
@@ -1231,6 +1405,12 @@ def parser() -> argparse.ArgumentParser:
     add = sub.add_parser("claude-add", help="capture the currently active Claude session")
     add.add_argument("name")
     add.add_argument("--source", type=Path, default=Path.home() / ".claude" / ".credentials.json")
+    add.add_argument(
+        "--config-dir",
+        type=Path,
+        help="Claude Code config dir to copy the login from (e.g. ~/.claude-work); "
+        "on macOS this reaches the matching Keychain entry",
+    )
     login = sub.add_parser("claude-login", help="authenticate a Claude account without changing the default session")
     login.add_argument("name")
     login.add_argument("--email")
@@ -1255,7 +1435,7 @@ def main() -> int:
     command = args.command or ("watch" if sys.stdout.isatty() else "once")
     try:
         if command == "claude-add":
-            claude_add(args.name, args.source)
+            claude_add(args.name, args.source, args.config_dir)
         elif command == "claude-login":
             claude_login(args.name, args.email)
         elif command == "claude-list":
