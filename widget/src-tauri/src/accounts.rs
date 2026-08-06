@@ -13,6 +13,66 @@ use serde_json::Value;
 use crate::collector::claude;
 use crate::collector::config::{claude_dir, cursor_config, home, read_json, write_json};
 
+/// Records where a profile's credential was copied from, so a copy the CLI has
+/// rotated past can be re-synced instead of registered again by hand. See
+/// `claude::ensure_fresh`.
+pub(crate) const SOURCE_FILE: &str = "source.json";
+
+/// The (source id, account) recorded when the profile was registered, when
+/// there is one. Profiles that own their login record none, and so keep the
+/// plain snapshot behavior.
+pub(crate) fn profile_source(profile_dir: &Path) -> Option<(String, Option<String>)> {
+    let record = read_json(&profile_dir.join(SOURCE_FILE)).ok()?;
+    let id = record.get("source")?.as_str().filter(|id| !id.is_empty())?.to_string();
+    let email = record.get("email").and_then(Value::as_str).map(str::to_string);
+    Some((id, email))
+}
+
+/// Records the source, and with it the account it held: a source that later
+/// logs into a *different* account must not be adopted, or the profile would
+/// silently change identity.
+pub(crate) fn write_profile_source(
+    profile_dir: &Path,
+    id: &str,
+    email: Option<&str>,
+) -> Result<(), String> {
+    let mut record = serde_json::json!({ "source": id });
+    if let Some(email) = email {
+        record["email"] = serde_json::json!(email);
+    }
+    write_json(&profile_dir.join(SOURCE_FILE), &record)
+}
+
+/// The Claude Code config dir a source id belongs to, for the account check.
+fn source_config_dir(id: &str) -> Option<PathBuf> {
+    if let Some(path) = id.strip_prefix("file:") {
+        return Path::new(path).parent().map(Path::to_path_buf);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(service) = id.strip_prefix("keychain:") {
+        return claude_dirs().into_iter().find(|dir| keychain_service_for(dir) == service);
+    }
+    None
+}
+
+/// The source's current credential, or None when there is no source, it cannot
+/// be read, or it has since been logged into another account.
+pub(crate) fn source_credential(profile_dir: &Path) -> Option<Value> {
+    let (id, expected) = profile_source(profile_dir)?;
+    if let (Some(expected), Some(dir)) = (expected.as_deref(), source_config_dir(&id)) {
+        if let Some(current) = dir_active_email(&dir) {
+            if !current.eq_ignore_ascii_case(expected) {
+                return None;
+            }
+        }
+    }
+    let data = read_source(&id).ok()?;
+    let oauth = data.get("claudeAiOauth")?;
+    oauth.get("accessToken").and_then(Value::as_str)?;
+    oauth.get("refreshToken").and_then(Value::as_str)?;
+    Some(data)
+}
+
 #[derive(Serialize)]
 pub struct Candidate {
     pub id: String,
@@ -198,6 +258,7 @@ pub fn add_claude(id: &str) -> Result<Registered, String> {
     let staging = claude_dir().join(format!(".staging-{}", std::process::id()));
     let staged = staging.join(".credentials.json");
     write_json(&staged, &data)?;
+    write_profile_source(&staging, id, None)?;
     let (email, plan) = match claude::identify(&staged) {
         Ok(identity) => identity,
         Err(err) => {
@@ -205,13 +266,17 @@ pub fn add_claude(id: &str) -> Result<Registered, String> {
             return Err(err);
         }
     };
+    write_profile_source(&staging, id, Some(&email))?;
 
     // One profile per account: an existing profile with the same email wins —
-    // its refresh-token lineage keeps working; the staged copy is dropped.
+    // its refresh-token lineage keeps working; the staged copy is dropped. It
+    // does take the source over, so re-adding an account whose copy went stale
+    // re-points it at the login it should be mirroring.
     for dir in profiles() {
         if let Ok((existing, _)) = claude::identify(&dir.join(".credentials.json")) {
             if existing.eq_ignore_ascii_case(&email) {
                 let _ = fs::remove_dir_all(&staging);
+                let _ = write_profile_source(&dir, id, Some(&email));
                 let profile =
                     dir.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
                 return Ok(Registered { profile, email, plan, already: true });
@@ -279,7 +344,7 @@ pub fn remove_cursor() -> Result<(), String> {
     fs::remove_file(cursor_config()).map_err(|err| err.to_string())
 }
 
-fn read_source(id: &str) -> Result<Value, String> {
+pub(crate) fn read_source(id: &str) -> Result<Value, String> {
     if let Some(path) = id.strip_prefix("file:") {
         return read_json(Path::new(path));
     }
