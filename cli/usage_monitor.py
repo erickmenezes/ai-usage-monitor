@@ -646,7 +646,9 @@ def collect_codex() -> Provider:
             except OSError:
                 pass
         raw = data.get("rateLimits") or {}
-        plan = raw.get("planType", raw.get("plan_type", ""))
+        # `or` rather than a .get default: the key is often present but null,
+        # and str(None) would put the literal "None" on screen as the plan.
+        plan = raw.get("planType") or raw.get("plan_type") or ""
         result = Provider("Codex", "ChatGPT", str(plan).replace("_", " ").title(), codex_email())
         if live_error:
             result.details.append(f"⚠ local cache · app-server: {live_error}")
