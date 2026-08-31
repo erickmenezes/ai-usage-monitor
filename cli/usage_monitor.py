@@ -175,6 +175,13 @@ KEYCHAIN_SERVICE = "Claude Code-credentials"
 #: re-synced instead of re-added by hand. See `ensure_fresh_claude`.
 SOURCE_FILE = "source.json"
 
+#: Which version of its source each profile has already read this run, and the
+#: lock guarding it — `collect_all` fans the profiles out across a thread pool.
+#: In memory on purpose: re-running is then the way to retry a read that was
+#: denied, rather than editing a state file.
+_SOURCE_READS: dict[str, str] = {}
+_SOURCE_READS_LOCK = threading.Lock()
+
 
 def claude_keychain_read(service: str = KEYCHAIN_SERVICE) -> dict[str, Any] | None:
     """The Claude Code session from the macOS Keychain, or None.
@@ -408,37 +415,108 @@ def source_credential(profile_dir: Path) -> dict[str, Any] | None:
     return data
 
 
+def source_version(profile_dir: Path) -> str | None:
+    """A marker for the source's current contents, cheap enough to ask for on
+    every poll: the Keychain item's modification date, or the credential file's.
+    None when the source cannot be looked at at all.
+
+    `security find-generic-password` without `-w` prints attributes only, and
+    the attributes are not the secret — so this never raises the Keychain
+    permission prompt. Only `claude_keychain_read` does.
+    """
+    recorded = profile_source(profile_dir)
+    if recorded is None:
+        return None
+    source_id = recorded[0]
+    if source_id.startswith("file:"):
+        try:
+            return str(Path(source_id[len("file:"):]).stat().st_mtime)
+        except OSError:
+            return None
+    if not source_id.startswith("keychain:") or sys.platform != "darwin":
+        return None
+    service = source_id[len("keychain:"):]
+    if not service.startswith(KEYCHAIN_SERVICE):
+        return None
+    try:
+        result = subprocess.run(
+            ["security", "find-generic-password", "-s", service],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    for line in result.stdout.splitlines():
+        if '"mdat"' in line:
+            return line.strip()
+    return None
+
+
+def should_read_source(profile_dir: Path, version: str | None) -> bool:
+    """True when this profile's source is worth reading: it has not been read
+    this run, or it has changed since.
+
+    A source-backed profile whose token expired stays expired until the CLI
+    refreshes it, and `watch` comes back every minute. Without this gate the
+    source would be read — and on macOS the login password asked for — once a
+    minute for as long as the CLI stays unused. Gating on the version means one
+    read per thing there is to read, and a CLI refresh bumps the version, so
+    recovery still lands within one poll.
+
+    An unreadable version counts as a version of its own: a source we cannot
+    even stat is one whose secret we would fail to read too.
+    """
+    marker = version or "unknown"
+    with _SOURCE_READS_LOCK:
+        if _SOURCE_READS.get(str(profile_dir)) == marker:
+            return False
+        _SOURCE_READS[str(profile_dir)] = marker
+        return True
+
+
+def adopt_claude_source(profile_dir: Path, path: Path) -> dict[str, Any]:
+    """Take over whatever token the profile's source holds now. Never refreshes
+    — see `ensure_fresh_claude`."""
+    if not should_read_source(profile_dir, source_version(profile_dir)):
+        raise RuntimeError("waiting for Claude Code to refresh this session")
+    fresh = source_credential(profile_dir)
+    if fresh is None:
+        raise RuntimeError(
+            "could not read the Claude Code session — allow Keychain access, "
+            "or register this account again"
+        )
+    # Worth keeping even when it is expired: it carries the CLI's live refresh
+    # token, so our copy stops drifting from the login it mirrors.
+    write_private_json(path, fresh)
+    if claude_expiring(fresh):
+        raise RuntimeError("Claude Code's session has expired — run claude once")
+    return fresh
+
+
 def ensure_fresh_claude(profile_dir: Path, path: Path, data: dict[str, Any]) -> dict[str, Any]:
-    """Bring the profile's cached credential up to date, healing the refresh
-    race against the Claude Code CLI.
+    """Bring the profile's cached credential up to date without ever rotating a
+    token the Claude Code CLI owns.
 
     A profile registered from an existing CLI login is a *copy* of a session the
     CLI still owns, and the token endpoint rotates the refresh token on every
     use: whichever side refreshes first leaves the other holding a token the
-    server has already dropped, and that copy stays dead (until now, the account
-    had to be registered again by hand). The account in daily use in the CLI
-    loses this race almost every time.
+    server has already dropped. `watch` polls every minute and the CLI only
+    refreshes when you actually run it, so we win that race nearly always — and
+    the symptom lands on the CLI, whose login "expires" for no reason the user
+    can see.
 
-    So the source recorded at registration is the authority. When our copy is
-    about to expire we adopt the source's token if it is still valid — no
-    refresh, so nothing to race — and only refresh ourselves when the source has
-    nothing better. A rejected refresh means the CLI rotated past us, and the
-    source's refresh token is the live one to use instead.
+    So a source-backed profile never refreshes. It adopts what the CLI wrote,
+    and when the CLI's token is expired too it says so and waits. Only a profile
+    that owns its own login refreshes.
     """
     if not claude_expiring(data):
         return data
-    fresh = source_credential(profile_dir)
-    if fresh is not None and not claude_expiring(fresh):
-        write_private_json(path, fresh)
-        return fresh
+    if profile_source(profile_dir) is not None:
+        return adopt_claude_source(profile_dir, path)
     try:
         return refresh_claude(path, data)
     except Exception as exc:
-        if fresh is not None:
-            try:
-                return refresh_claude(path, fresh)
-            except Exception:
-                pass
         if "invalid_grant" in str(exc):
             raise RuntimeError("session revoked — register this account again") from None
         raise
